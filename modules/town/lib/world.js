@@ -5,8 +5,8 @@
  * 好处是「现在几点」永远跟窗外一致，不需要单独的世界时钟，也不会跑偏。
  *
  * 一天的结构（工作日）：
- *   00-07 睡 → 07-08 起床 → 08-12 上学 → 12:00 放学回家 → 12:20-23:00 她自己的时间 → 23-24 睡
- * 「她自己的时间」这一段不强制挪位置：她爱待哪儿待哪儿。
+ *   00-07 睡 → 07-08 起床 → 08-12 上学 → 12:00 放学解锁 → 12:00-23:00 她自己的时间 → 23-24 睡
+ * 「她自己的时间」不强制挪位置：放学那一刻只解锁，不拉回家，她爱待哪儿待哪儿。
  * 只有睡觉和上学是硬锚点——不然凌晨三点她还在江堤站着，看着不对劲。
  *
  * v0.5.0 城市：
@@ -15,6 +15,7 @@
  */
 
 import { SCENES, spotOf, placesOf, isRoom, activeCity } from './scenes.js'
+import { walkMinutes, walkRoad } from './city.js'
 import { NPCS, placeOf } from './npcs.js'
 import { weatherAt, outdoorHint } from './weather.js'
 import { bondOf } from './bond.js'
@@ -23,14 +24,20 @@ import { line as promiseLine } from './promises.js'
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 
-/** 工作日的作息：hour → { scene, spot, label } */
+/**
+ * 工作日的作息：hour → { scene, spot, label }
+ *
+ * 上学时段只锚「学院」这个大区（scene），不钉具体地点：
+ * 到点把她送到学院，之后教室、操场、图书馆、食堂她自己选，想去哪去哪。
+ * 放学（12:00）只解锁，不拉回家：她当时在哪就留在哪，之后去哪儿全由她自己定。
+ * 作息格是「到点该在哪」，不是「每分钟必须在哪」——归位只在跨格那一刻发生（见 tick）。
+ */
 const WEEKDAY_ROUTINE = [
   { from: 0, to: 7, scene: 'home', spot: 'room', label: '在睡觉' },
   { from: 7, to: 7.8, scene: 'home', spot: 'room', label: '刚醒，还没起来' },
   { from: 7.8, to: 8, scene: 'home', spot: 'living', label: '收拾一下准备出门' },
-  { from: 8, to: 12, scene: 'school', spot: 'classroom', label: '在学校' },
-  { from: 12, to: 12.34, scene: 'home', spot: 'living', label: '放学回家' },
-  { from: 12.34, to: 23, scene: '', spot: '', label: '自己的时间', free: true },
+  { from: 8, to: 12, scene: 'school', spot: 'classroom', label: '上学时间', atSchool: true },
+  { from: 12, to: 23, scene: '', spot: '', label: '放学了，自己的时间', free: true },
   { from: 23, to: 24, scene: 'home', spot: 'room', label: '准备睡了' },
 ]
 
@@ -81,6 +88,14 @@ export function defaultState() {
     // [{ at, kind, npcId, npcName, scene, spot, placeName, fill, dish, status }]
     // 答应过的事：到点她自己会去（见 lib/promises.js）
     promises: [],
+    // [{ npcId, scene, spot, at, until }] NPC 到达后的临时驻留。只影响 peopleIn 的
+    // 在场名单，到 until 自然失效。来源两种：NPC 行程到点落地（见 advanceNpcTrips）、
+    // 主人硬塞的即时驻留。跟 promises 分开：promise 是「她去赴约」，方向相反。
+    arrivals: [],
+    // 12-08 重构：NPC 走路复用她的移动设定——按 walkMinutes 算 arriveAt，路上人留原地，
+    // 到点 tick 才会落地成 arrival。触发靠邀约答应（不是猜「上来了/到门口」这类到达词）。
+    // [{ npcId, npcName, from, fromSpot, to, toSpot, departAt, arriveAt, minutes, road, until, madeBy }]
+    trips: [],
     slotKey: '',         // 上一次推进时落在哪个作息段，用来判断「刚跨进自由时间」
     lastTick: 0,
     lastBeat: 0,        // 上次心跳是哪一刻（定时器和 live() 共用，用来保证一分钟只跑一次）
@@ -98,6 +113,8 @@ export function normalize(state) {
   if (!Array.isArray(s.talks)) s.talks = []
   if (!Array.isArray(s.npcFacts)) s.npcFacts = []
   if (!Array.isArray(s.promises)) s.promises = []
+  if (!Array.isArray(s.arrivals)) s.arrivals = []
+  if (!Array.isArray(s.trips)) s.trips = []
   if (!s.bond || typeof s.bond !== 'object') s.bond = {}
   if (!Array.isArray(s.log)) s.log = []
   if (!Array.isArray(s.diary)) s.diary = []
@@ -112,8 +129,8 @@ export function normalize(state) {
   return s
 }
 
-function pushLog(state, text, now = Date.now()) {
-  state.log.unshift({ at: now, text, kind: 'move' })
+function pushLog(state, text, now = Date.now(), kind = 'move') {
+  state.log.unshift({ at: now, text, kind })
   if (state.log.length > 60) state.log.length = 60
 }
 
@@ -142,7 +159,9 @@ function land(state, now) {
  * 2. 没在走 → 按作息
  */
 export function tick(state, now = Date.now(), followRoutine = true) {
-  const changes = []
+  // NPC 行程先推进：到点的落地成 arrival，plansAt 下一行就能读到。
+  // 放在最前面，这样她自己在路上（下面提前 return）时 NPC 也照常到点。
+  const changes = advanceNpcTrips(state, now)
   const date = new Date(now)
   const prev = state.she || {}
 
@@ -156,35 +175,47 @@ export function tick(state, now = Date.now(), followRoutine = true) {
       if (msg) changes.push({ at: now, text: msg + '（路上耽搁了）' })
     }
     state.lastTick = now
-    for (const c of changes) pushLog(state, c.text, c.at)
+    for (const c of changes) pushLog(state, c.text, c.at, c.kind || 'move')
     return changes
   }
 
   const slot = routineAt(date)
-  // 只有「刚从非自由时段跨进自由时段」这一个瞬间才放学回家。
-  // 不加这个判断，她自由时间去学校附近吃东西，下一跳就会被拽回家——
-  // 然后她又出门吃，一分钟来回一次，永远吃不上饭。
   const slotKey = slot ? `${slot.from}|${slot.to}` : ''
   const oldKey = String(state.slotKey || '')
-  // 上一跳还在「上学」那一段，这一跳进了自由时间——这才叫放学。
-  // 只是「现在是自由时间」不够：她自由时间跑去学院吃饭，也会被算成放学。
-  const enteredFree = slot && slot.free && slotKey !== oldKey && oldKey.startsWith('8|12')
-  if (followRoutine && slot && now > Number(prev.manualUntil || 0)) {
-    // 从「在上学」跨进「自己的时间」：先把她带回家。
-    if (enteredFree && prev.scene === 'school') {
-      const p = spotOf('home', 'living')
-      state.she = { ...prev, scene: 'home', spot: 'living', since: now, manualUntil: 0, trip: null }
-      changes.push({ at: now, text: `放学回家：家 · ${p ? p.name : '客厅'}` })
+  // 跨格 = 这一跳刚踏进新的作息格。归位只在这一刻发生。
+  // 上一版的毛病：只要当前格不是自由时间，就每分钟检查「人是不是在锚点」，
+  // 不在就硬拽回去——于是上学四小时被钉死在教室，课间去操场、去食堂
+  // 都会在下一分钟被拉回，主人放行也只能撑五分钟。
+  const crossed = slotKey !== oldKey
+  // 放学（8|12 → 自由时段）只解锁，不回家：那一跳什么都不做，她留在原地，
+  // 之后去哪儿由她自己用 go_place 定。硬拉回家会造成「出门吃口东西→下一跳被
+  // 拽回→再出门」的一分钟来回，永远吃不上饭。
+  const atSchool = Boolean(slot && slot.atSchool)
+  // 主人放行/她自己说要走会设 manualUntil。保护期内不认下这个新格，
+  // 等保护期结束那一跳再补归位——否则放行刚好跨格时会永久错过归位，
+  // 人就一直留在放行地点，直到下一次跨格。
+  const held = followRoutine && slot && now <= Number(prev.manualUntil || 0)
+  if (followRoutine && slot && !held) {
+    if (atSchool) {
+      // 上学时段只管「人在不在学院」，不管具体地点。
+      // 8 点还没到学院 → 送到学院教室；已经在学院了 → 她爱待哪个地点待哪个，
+      // 教室、操场、图书馆、食堂都随她，绝不因为不在教室就把她拽回来。
+      if (crossed && prev.scene !== 'school') {
+        const p = spotOf('school', slot.spot)
+        state.she = { ...prev, scene: 'school', spot: slot.spot, since: now, manualUntil: 0, trip: null }
+        changes.push({ at: now, text: `${slot.label}：学院 · ${p ? p.name : slot.spot}` })
+      }
     } else if (!slot.free && (prev.scene !== slot.scene || prev.spot !== slot.spot)) {
+      // 睡觉这类硬锚点：照旧每跳兜底归位。放学后是自由格，不在这里，她留在原地。
       state.she = { ...prev, scene: slot.scene, spot: slot.spot, since: now, manualUntil: 0, trip: null }
       const s = SCENES[slot.scene]
       const p = spotOf(slot.scene, slot.spot)
       changes.push({ at: now, text: `${slot.label}：${s ? s.name : slot.scene} · ${p ? p.name : slot.spot}` })
     }
+    state.slotKey = slotKey
   }
-  state.slotKey = slotKey
   state.lastTick = now
-  for (const c of changes) pushLog(state, c.text, c.at)
+  for (const c of changes) pushLog(state, c.text, c.at, c.kind || 'move')
   return changes
 }
 
@@ -287,7 +318,83 @@ function plansAt(state, now) {
     if (prev && Number(prev.at) > at) continue
     map.set(npcId, p)
   }
+  // 12-08 真机：小满在 talk_to 里说「我刚到楼下了」，可人还留在学院。
+  // 已经到了的人不能被未来约定挤掉，也不能输给固定作息——arrival 优先，
+  // 且在窗口内直接盖掉这个人的 promise（人已经在场，不再算「正赶来」）。
+  const arrivals = state && Array.isArray(state.arrivals) ? state.arrivals : []
+  for (const a of arrivals) {
+    if (!a) continue
+    const npcId = String(a.npcId || '')
+    const scene = String(a.scene || '')
+    if (!npcId || !scene || !SCENES[scene]) continue
+    const at = Number(a.at) || 0
+    const until = Number(a.until) || at + 2 * 3600_000
+    if (!at || now < at || now > until) continue
+    map.set(npcId, { npcId, scene, spot: String(a.spot || ''), at, until, arrived: true })
+  }
   return map
+}
+
+/**
+ * 给 NPC 排一趟行程——跟她出门走同一套：距离表算时间，路上人留原地，到点才落地。
+ *
+ * from 取 NPC 此刻的作息地点（placeOf），to 是邀约要去的地方。minutes 走 walkMinutes，
+ * 查不到按 10 分钟。arriveAt 之前 plansAt 不认这趟，人还在原地；到点由 advanceNpcTrips
+ * 转成 arrival，才出现在目的地。这样位置只由行程决定，不用猜她嘴上说「上来啦」。
+ */
+export function queueNpcTrip(state, npc, toScene, toSpot, now = Date.now(), madeBy = 'invite') {
+  if (!npc || !SCENES[toScene]) return { ok: false, reason: '没有这个地方：' + toScene }
+  const wet = Boolean(weatherAt(now).wet)
+  const from = placeOf(npc, new Date(now), wet) || { scene: 'home', spot: '' }
+  const fromScene = SCENES[from.scene] ? from.scene : 'home'
+  const fromSpot = from.spot || ''
+  const city = activeCity()
+  const minutes = walkMinutes(city, fromScene, toScene)
+  const arriveAt = now + minutes * 60_000
+  if (!Array.isArray(state.trips)) state.trips = []
+  // 同一个人的旧行程先撤掉，免得反复答应堆一堆
+  state.trips = state.trips.filter((t) => t && t.npcId !== npc.id)
+  const trip = {
+    npcId: npc.id, npcName: npc.name,
+    from: fromScene, fromSpot, to: toScene, toSpot: toSpot || '',
+    departAt: now, arriveAt, minutes,
+    road: walkRoad(city, fromScene, toScene),
+    until: arriveAt + 2 * 3600_000,
+    madeBy,
+  }
+  state.trips.unshift(trip)
+  if (state.trips.length > 12) state.trips.length = 12
+  pushLog(state, `${npc.name}从${(SCENES[fromScene] || {}).name || fromScene}出发去${(SCENES[toScene] || {}).name || toScene}，${minutes}分钟`, now)
+  return { ok: true, trip }
+}
+
+/**
+ * 到点把行程落地成 arrival（沿用旧字段，plansAt 已经会读）。
+ * 路上这段时间 NPC 留在原地作息里——跟她 trip 未落地时人还在出发地一个道理。
+ */
+export function advanceNpcTrips(state, now = Date.now()) {
+  if (!state || !Array.isArray(state.trips) || !state.trips.length) return []
+  const landed = []
+  const keep = []
+  for (const t of state.trips) {
+    if (!t) continue
+    if (now > Number(t.until || 0)) continue // 过期，丢掉
+    if (now >= Number(t.arriveAt || 0) && t.status !== 'landed') {
+      if (!Array.isArray(state.arrivals)) state.arrivals = []
+      state.arrivals = state.arrivals.filter((a) => a && a.npcId !== t.npcId)
+      state.arrivals.unshift({
+        npcId: t.npcId, npcName: t.npcName,
+        scene: t.to, spot: t.toSpot, at: t.arriveAt, until: t.until,
+        madeBy: t.madeBy || 'trip',
+      })
+      if (state.arrivals.length > 12) state.arrivals.length = 12
+      t.status = 'landed'
+      landed.push({ at: now, text: `${t.npcName}到了 ${(SCENES[t.to] || {}).name || t.to}`, kind: 'arrival' })
+    }
+    keep.push(t)
+  }
+  state.trips = keep
+  return landed
 }
 
 /** 某个场景在此刻有谁。传 state 时，进行中的约定会覆盖固定作息。 */
@@ -527,6 +634,8 @@ export function snapshot(state, now = Date.now(), opts = {}) {
 
   if (slot && slot.free) {
     lines.push('这个点是你自己的时间——想待在原地就待着，想出去就用 go_place。')
+  } else if (slot && slot.atSchool) {
+    lines.push('这个点你在学院上学——教室、操场、图书馆、食堂、走廊都由你自己选，想去哪个地点就用 go_place，别跑出学院。')
   } else if (slot && slot.label) {
     lines.push(`这个点你本来在做：${slot.label}。`)
   }

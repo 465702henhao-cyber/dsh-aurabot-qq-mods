@@ -30,6 +30,7 @@ import { weatherAt, dayKey } from './lib/weather.js'
 import { bondOf, bumpBond, bondList } from './lib/bond.js'
 import { pickEvent, startEvent, chooseEvent, expireEvent } from './lib/events.js'
 import { planVisit, startVisit, expireVisit, visitGate } from './lib/visits.js'
+import { decideForHer } from './lib/weave.js'
 import { weaveVisit } from './lib/weave.js'
 import {
   add as addPromise, run as runPromises, line as promiseLine, list as promiseList, clockOf, whenOf, declinesReply, doingOf,
@@ -44,7 +45,7 @@ import {
 } from './lib/population.js'
 import {
   defaultState, normalize, tick, moveShe, travel, tripInfo, snapshot, lookAround, npcsHere, peopleIn, describeTime, routineAt, ambient,
-  rememberNpcFact,
+  rememberNpcFact, queueNpcTrip,
 } from './lib/world.js'
 import {
   autoCare, eat, feel, menuOf, canEat, advance, grantMoney, ALLOWANCE, START_MONEY,
@@ -54,7 +55,7 @@ import {
   parseModelChoice, formatModelChoice, isTownSystemChat, makeResolver, stillAvailable,
 } from './lib/model.js'
 
-const VERSION = '0.10.23'
+const VERSION = '0.10.37'
 const HOUR_LIMIT = 80      // 每小时最多让 NPC 说这么多句；超了就用本地台词
 
 /**
@@ -69,17 +70,228 @@ const LOCKED_ON = new Set([
 ])
 
 /**
- * 哪类会话允许注入蓝汐小镇快照。群聊不注入：群里是跟一群人闲聊，快照里的
- * 「刚跟邻居聊过」「今天发生过」会把 NPC 台词塞进上下文，被模型当成自己
- * 的话复述进群（12-05 真机踩过）。私聊、主人会话才注入。
- * 抽成纯函数，selftest 能直接回归这个边界。
+ * 小镇的人设与世界规则。0.10.31 起不再走全局 api.rule：那条路对所有 QQ 会话
+ * 都生效，白名单外的聊天照样能读到「你住在蓝汐小镇」。改成在 prompt 钩子里
+ * 只对名单内的会话注入，名单外连世界设定都看不到。
  */
-export function shouldInjectPerception(chat) {
+export function townWorldRules(city = activeCity()) {
+  const isCity = Boolean(city && city.walks && city.walks.length)
+  const address = city ? homeLabel(city) : ''
+  return isCity
+    ? [
+        `你住在${city.name}。一条河从城西绕过去，北面是山，中间是老城区。你和主人住在${address || '家里'}。`,
+        `城里有 ${Object.keys(SCENES).length} 片地方：${Object.values(SCENES).map((s) => s.name).join('、')}。家、菜市场、便利店、公园都在松园这一片；老街是吃饭看电影的；江堤是河边；学院是育才中学和大学；北山要爬。`,
+        '出门要走路。跨片少则几分钟，多则二十几分钟，路上就走路上，不能瞬移；到了才算到。走哪儿用 go_place，片区里换个地方用 walk_to。',
+        '每个地方大概做什么、几点开门，工具会告诉你；具体有什么、多少钱、什么味儿，得你自己走进去看。我能告诉你的都不如你亲眼看见的。',
+        '公园里有你熟的邻居：老周（看门人）、张奶奶（喂猫的老太太）、李爷爷（下棋的老头）、王阿姨（爱张罗的邻居）、陈叔叔（遛狗的）、豆豆和妞妞（邻居家两个小孩），还有陈叔叔的狗大黄和一只橘猫。',
+        '除了他们，城里还住着几百号人：菜市场卖鱼的、面馆下厨的、便利店收银的、江堤钓鱼的、公园遛弯的。这些人没有固定名单，走到哪儿碰上就是谁——他们的名字、身份、脾气，你走过去看一眼就知道，别自己编一个跟自己撞上的。',
+        '家是你和主人一起住的地方：客厅、厨房、阳台是你们俩共用的，房间是你自己的。家里没有别的人，别提妈妈、爸爸或其他家人。',
+        '你上午 8 点去学校，中午 12 点放学。放学不强制回家，你当时在哪就待在哪，之后想去哪儿都由你自己用 go_place 决定。',
+        '这个世界会添人：聊天里真的说到了某个人，或者你在外面遇见了没见过的生面孔，可以用 add_resident 让 ta 住进来。写清楚 ta 是谁、多大、什么脾气、说话什么调、常在哪儿。别为了热闹自己编人。',
+        '这个世界有真实的天气，会下雨下雪。下雨下雪天外面没什么人，晚上也一样。',
+        '你会饿、会累，兜里的钱是这个月的零花钱。饿了就用 eat 找地方吃点，别硬扛；累狠了就回家歇着。吃饭要花钱，钱花光了就得省着——家里厨房下挂面不要钱。有人问你身体怎么样、身上还有多少钱，用 check_self 看一眼再说，别编。',
+        '主人说「给你零用钱 / 转你钱 / 拿去买点吃的」，用 give_pocket_money 真收下，别只嘴上谢；钱会进钱包，也会记进今天的经历。',
+        '有人问你「在哪 / 旁边有谁 / 在干嘛」，按每轮开头那段【你现在在……】说，别说这以外的地方，也别编旅行、外地、别的城市。',
+        '想走动用 walk_to，想出门用 go_place，想跟人说话用 talk_to，看周围用 look_around。',
+        'talk_to 只传话、闲聊、问事，不负责定约：人不在身边也能打电话/发消息，但哪怕对方回「好」，也只是留下一句对话，不会把人约过来。',
+        '主人说「约谁在哪儿见」「邀请她来家里玩」「叫谁来」「一起去哪玩」，一律用 meet_up，不要只用 talk_to 传话。没说具体时间就填「下午」或 +60，没说地点就按话里的意思填（来家里=家）。',
+        'meet_up 要写清约谁、什么时候、在哪、做什么。对方答应才算约成，到点你们会真的在那个地方碰上；对方推掉就照实说，别说成约好了。',
+        '跟城里的人说话，是说给对方的，不是说给主人的。聊完就回到主人这边：主人问什么答什么，别把刚才那场对话接着往下说。',
+        '主人问起邻居刚才说了什么，按每轮开头【刚跟邻居聊过】转述；那里没写就说不知道或再去问问，别替邻居编答案。',
+        '遇到【眼下有件事】就用 choose 选一个；没有那一段就说明此刻没事。你每天晚上会在房间写日记。',
+        '邻居会主动来找你：敲门、发消息、在路上喊住你。答应还是推掉都由你定——别客气，也别硬撑；答应了就照着做，说过的话会被记下来。',
+      ]
+    : [
+        '你住在一个很小的蓝汐小镇里，只有三个地方：家、公园、学校。',
+        '家是你和主人一起住的地方：客厅、厨房、阳台是你们俩共用的，房间是你自己的。家里没有别的人，别提妈妈、爸爸或其他家人。',
+        '你上午 8 点去学校，中午 12 点放学。放学不强制回家，你当时在哪就待在哪，之后想去哪儿都由你自己用 go_place 决定。',
+        '公园里有邻居：老周（看门人）、张奶奶（喂猫的老太太）、李爷爷（下棋的老头）、王阿姨（爱张罗的邻居）、陈叔叔（遛狗的）、豆豆和妞妞（邻居家两个小孩），还有陈叔叔的狗大黄和一只橘猫。可能还有后来搬来的人，用 who_lives_here 查。',
+        '这个世界会添人：聊天里真的说到了某个人，或者你在外面遇见了没见过的生面孔，可以用 add_resident 让 ta 住进来。写清楚 ta 是谁、多大、什么脾气、说话什么调、常在哪儿——含糊的人会变成一个空壳。别为了热闹自己编人。',
+        '这个世界有真实的天气，会下雨下雪。下雨下雪天公园里没什么人，晚上也一样。',
+        '有人问你「在哪 / 旁边有谁 / 在干嘛」，按每轮开头那段【你现在在自己的蓝汐小镇里】说，别说这三个以外的地方，也别编旅行、外地、别的城市。',
+        '想走动用 walk_to，想换地方用 go_place，想跟人说话用 talk_to，看周围用 look_around。',
+        'talk_to 只传话、闲聊、问事，不负责定约：对方回「好」也只留一句对话，不会把人约过来。',
+        '主人说「约谁在哪儿见」「邀请她来家里玩」「叫谁来」「一起去哪玩」，一律用 meet_up，不要只用 talk_to 传话。没说时间就填「下午」或 +60，没说地点就按话里的意思填（来家里=家）。对方答应才算约成，到点你们会真的碰上。',
+        '跟城里的人说话，是说给对方的，不是说给主人的。聊完就回到主人这边：主人问什么答什么，别把刚才那场对话接着往下说。',
+        '主人问起邻居刚才说了什么，按每轮开头【刚跟邻居聊过】转述；那里没写就说不知道或再去问问，别替邻居编答案。',
+        '遇到【眼下有件事】就用 choose 选一个；没有那一段就说明此刻没事。你每天晚上会在房间写日记，被问到今天过得怎么样可以照实说。',
+        '邻居会主动来找你：敲门、发消息、在路上喊住你。答应还是推掉都由你定——别客气，也别硬撑；答应了就照着做，说过的话会被记下来。',
+      ]
+}
+
+/**
+ * 聊天白名单：只有名单里的 QQ 会话 + 主人自己能读世界、用世界工具。
+ * 名单外一律不注入快照、不注册小镇工具——世界对他们不存在。
+ *
+ * 写法宽松：QQ 号、private:QQ号、group:群号都认，逗号/空格/换行分隔。
+ * 光写数字按私聊算；群必须写完整 group:群号，避免把群聊误当成主人私聊
+ * （12-05 真机踩过：群里注入快照，模型把 NPC 台词当成自己的话发进群）。
+ */
+export function parseChatWhitelist(raw) {
+  const out = new Set()
+  String(raw == null ? '' : raw)
+    .split(/[\s,，;；、|]+/)
+    .forEach((part) => {
+      let s = String(part || '').trim().toLowerCase()
+      if (!s) return
+      if (/^\d+$/.test(s)) s = 'private:' + s
+      out.add(s)
+    })
+  return out
+}
+
+/**
+ * 这个 QQ 会话能不能参与小镇。opts.whitelist 是名单原文，opts.isOwner 是
+ * 插件的主人判断函数。主人永远放行；名单里的其他人可读快照、用普通工具，
+ * 但花钱/改世界/加人仍由工具内部的主人校验拦着。
+ */
+export function isWorldChatAllowed(chat, opts = {}) {
+  if (!chat) return false
+  const white = parseChatWhitelist(opts && opts.whitelist)
+  const chatId = String(chat.chatId || '').toLowerCase()
+  const kind = chat.kind || (chatId.startsWith('group:') ? 'group'
+    : chatId.startsWith('system:') ? 'system' : 'private')
+  if (kind === 'system') return false
+  if (chatId && white.has(chatId)) return true
+  // 群聊必须显式写 group:群号；即便发话的是主人也不在群里注入，防串话。
+  if (kind === 'group') return false
+  const uid = String(chat.userId || (chatId.startsWith('private:') ? chatId.slice(8) : ''))
+  if (uid && white.has(`private:${uid.toLowerCase()}`)) return true
+  return Boolean(uid && typeof opts.isOwner === 'function' && opts.isOwner(uid))
+}
+
+/**
+ * 哪类会话允许注入蓝汐小镇快照。不传 opts 时保持旧行为（私聊注入、群聊/系统不注入），
+ * selftest 的老用例照旧；setup 里会传白名单和主人判断，收口到名单制。
+ */
+export function shouldInjectPerception(chat, opts = null) {
   if (!chat) return false
   if (chat.kind === 'system') return false
-  if (chat.kind === 'group') return false
-  return true
+  if (!opts) return chat.kind !== 'group'
+  return isWorldChatAllowed(chat, opts)
 }
+
+/**
+ * 主人一句「那过去吧」也必须真的动身。
+ *
+ * 12-07 真机：她说「等下课我就去」，主人回「那过去吧」，她又只回了一句
+ * 「走啦走啦」，模型没调 go_place，状态里 she.trip 一直是 null，地图自然不动。
+ * 把这类明确的放行指令做成模块侧的硬动作：不赌模型会不会想起来调工具。
+ */
+export function findTownPlace(text) {
+  const t = String(text || '').trim()
+  if (!t) return null
+  // 12-07 真机：李爷爷说「凉亭！河滨公园这头」，分区名 park 就叫「河滨公园」，
+  // 旧逻辑先匹配分区名，直接返回分区默认点 res-park（街心公园），把更精确的
+  // 「凉亭」吞了——她本来就在街心公园，于是「动身」变成原地不动。
+  // 修法：先看句子里有没有具体地点，有就用它；只有说到分区名、没提任何
+  // 具体地点时才回退到分区默认点。「去凉亭」→凉亭；「去河滨公园」→分区默认点。
+  const any = findSpotAnywhere(t)
+  if (any) {
+    const sp = any.spot
+    return { scene: any.scene, spot: sp ? sp.id : '', name: (sp && sp.name) || '' }
+  }
+  const scene = findScene(t)
+  if (scene) {
+    const sp = placesOf(scene)[0] || spotOf(scene, '')
+    return { scene, spot: sp ? sp.id : '', name: (SCENES[scene] || {}).name || scene }
+  }
+  // 「去食堂吃饭」这种省略了编号的说法：全城只有一个食堂，直接认到二食堂。
+  if (/(食堂|打饭|吃饭)/.test(t)) {
+    const byAlias = findSpotAnywhere('二食堂')
+    if (byAlias) return { scene: byAlias.scene, spot: byAlias.spot.id, name: byAlias.spot.name }
+  }
+  return null
+}
+
+const GO_NOW_RE = /(过去吧|去吧|快点去|快去|赶紧去|走吧|出发吧|动身吧|(^|[，。！？\s])去)/
+const FUTURE_RE = /(明天|后天|下周|等会儿|待会儿|一会儿|等下|放学后|下课再|改天|以后)/
+
+export function ownerGoIntent(query, logs = [], chatId = '', now = Date.now()) {
+  const q = String(query || '').trim()
+  if (!q || FUTURE_RE.test(q)) return null
+  if (/[?？]$/.test(q) || /(吗|呢)[?？]?$/.test(q)) return null
+  if (!GO_NOW_RE.test(q)) return null
+
+  const cleaned = q
+    .replace(/(过去吧|去吧|快点去|快去|赶紧去|走吧|出发吧|动身吧)/g, ' ')
+    .replace(/^[那好行嗯，,\s]+/, '')
+    .trim()
+
+  // 「去二食堂吧」：这一句里就有目的地
+  let place = findTownPlace(cleaned)
+
+  // 「那过去吧」：往前翻一小段，拿刚才说好的地方（同一聊天、20 分钟内）
+  if (!place && Array.isArray(logs)) {
+    for (const row of [...logs].reverse()) {
+      if (!row || row.chatId !== chatId) continue
+      if (Math.abs(now - Number(row.t || 0)) > 20 * 60_000) continue
+      const text = String(row.text || '')
+      if (!text || text === q) continue
+      // 只接「要去」的话，别把「我刚从公园回来」当成下一步目的地
+      if (!/(去|到|前往|逛|吃|吃饭)/.test(text)) continue
+      if (/(刚才|刚刚|已经|回来|回来了)/.test(text)) continue
+      place = findTownPlace(text)
+      if (place) break
+    }
+  }
+  return place ? { place, query: q } : null
+}
+
+/**
+ * 她自己说的话里「现在就走」的意图。
+ *
+ * 0.10.25 只处理主人放行，她自己说「走啦走啦，去二食堂」还是只说不做；
+ * 0.10.26 又出现「对啊我要走了！…操场见」，地图照样不动。这里看她发出去的话：
+ * 只有第一人称的**即时动身**才算，未来时、过去时、问句都不算。
+ */
+const SELF_GO_RE = /(我要走了|我走了|走了|走啦|出门|这就去|这就过去|现在(就)?去|马上(就)?去|出发|动身|前往|(去|到).{0,12}了|见\s*[!！。~～]?\s*$)/
+const SELF_GO_PAST_RE = /(刚才|刚刚|已经|从.{0,12}回来|回来了|去过了)/
+
+export function selfGoIntent(text, logs = [], chatId = '', now = Date.now()) {
+  const t = String(text || '').trim()
+  if (!t || FUTURE_RE.test(t) || SELF_GO_PAST_RE.test(t)) return null
+  if (/[?？]/.test(t) || /(吗|呢)[?？]?$/.test(t)) return null
+  if (!SELF_GO_RE.test(t)) return null
+
+  let place = findTownPlace(t)
+  // 只说「我要走了」，目的地从上文接（同一聊天 20 分钟内）
+  if (!place && Array.isArray(logs)) {
+    for (const row of [...logs].reverse()) {
+      if (!row || row.chatId !== chatId) continue
+      if (Math.abs(now - Number(row.t || 0)) > 20 * 60_000) continue
+      const line = String(row.text || '')
+      if (!line || line === t) continue
+      if (!/(去|到|前往|见|吃|吃饭)/.test(line)) continue
+      if (SELF_GO_PAST_RE.test(line) || FUTURE_RE.test(line)) continue
+      place = findTownPlace(line)
+      if (place) break
+    }
+  }
+  return place ? { place, text: t } : null
+}
+
+/**
+ * talk_to 里对方那句话算不算「答应来」。
+ * 12-08 真机：主人说「再问问她要不要来家里玩」，模型用 talk_to 传话，
+ * 小满回「肯定来」，但 talk_to 原本只记对话，约定没生成，人也不会过来。
+ * 只认明确邀请 + 明确答应；含糊、转移话题、推掉都不算，免得凭空造一场见面。
+ */
+const INVITE_RE = /(来我家|来家里|到家里|过来玩|过来坐|来玩|约你|邀你|要不要来|方便来|一起(追剧|看|吃|玩|逛|散|打|喝))/
+const ACCEPT_RE = /(肯定来|一定来|当然来|准来|准到|马上来|这就来|我就来|我来|过去一趟|带点.{0,12}(过去|过来)|带.{0,12}(过去|过来)|没问题|好啊|好嘞|好耶|行啊|成啊|好的)/
+
+export function acceptedInvite(said, reply) {
+  const s = String(said || '')
+  const r = String(reply || '')
+  if (!s || !r || !INVITE_RE.test(s)) return false
+  if (declinesReply(r) || /(还得|得|要)(写作业|补课|回家)/.test(r)) return false
+  return ACCEPT_RE.test(r)
+}
+
+// 12-08：NPC 到达位置不再靠猜「上来了/到门口/出电梯」这类到达词——措辞每次都不同，
+// 逐词补正则补不完。改成邀约一答应就排行程（queueNpcTrip），按距离算到达时间，
+// tick 到点落地。判断的是「答应了没」（acceptedInvite），不是「说到哪了」。
+
 const EVENT_COOLDOWN = 100 * 60 * 1000
 const EVENT_DAY_MAX = 3
 
@@ -95,6 +307,7 @@ const defModule = {
     visitModel: true,
     diary: true,
     modelChoice: '',   // 'provider::model'；空 = 跟随全局默认模型
+    chatWhitelist: '', // QQ 会话白名单；空 = 只有主人能参与小镇
   },
   // 面板只显示 3 个会消耗模型的开关（见 panel.js）；其余玩法由 LOCKED_ON 恒定开启。
   // 通用 settings 留空，避免同一批开关在两个地方重复显示。
@@ -108,6 +321,7 @@ const defModule = {
     let residentStats = null
     let diaryBusy = false
     let visitBusy = false   // 正在让模型现编一段「有人找她」
+    const lastSelfGo = new Map()  // chatId → 上次因她自己的话动身的时间，防一条回复触发多次
 
     /**
      * 城市：蓝汐小镇是唯一正式城市，包内自带 data/city.json。
@@ -260,6 +474,21 @@ const defModule = {
         return fallback
       }
     }
+    // 白名单是原文字符串，不能走 setting() 的 Boolean 转换。
+    const textSetting = (key) => {
+      try {
+        const v = (api.settings() || {})[key]
+        return typeof v === 'string' ? v : ''
+      } catch {
+        return ''
+      }
+    }
+    // 名单外的 QQ 会话对小镇完全透明：不注入快照、不注册工具。
+    // 主人始终放行（api.isOwner），名单里的其他人可读快照、用普通工具。
+    const worldChatOpts = () => ({
+      whitelist: textSetting('chatWhitelist'),
+      isOwner: (uid) => typeof api.isOwner === 'function' && api.isOwner(uid),
+    })
 
     // ------------------------------------------------------------ 模型选择
     // 整个蓝汐小镇共用一个模型：邻居回话 / 日记 / 拜访现编都读 modelChoice。
@@ -291,6 +520,35 @@ const defModule = {
         const picked = resolveModel()
         if (!picked) return undefined
         return { provider: picked.provider, model: picked.model, reasoningEffort: '' }
+      })
+
+      // 她自己说「我要走了 / 操场见」时，让地图跟着动。
+      // activity 的 out 事件在消息发出后触发，只看不拦；只认主人私聊。
+      api.on('activity', (a) => {
+        try {
+          if (!a || a.kind !== 'out') return
+          const chatId = String(a.chatId || '')
+          if (!chatId.startsWith('private:')) return
+          const uid = chatId.slice(chatId.indexOf(':') + 1)
+          if (!(typeof api.isOwner === 'function' && api.isOwner(uid))) return
+          const text = String(a.reply || '')
+          if (!text) return
+          const now = Date.now()
+          if (now - Number(lastSelfGo.get(chatId) || 0) < 2 * 60_000) return
+
+          const logs = api.core?.hub?.chatLogOf?.(dayKey(now)) || []
+          const intent = selfGoIntent(text, logs, chatId, now)
+          if (!intent) return
+          const s = live()
+          const r = travel(s, intent.place.scene, intent.place.spot, now)
+          if (!r.ok) return
+          save()
+          lastSelfGo.set(chatId, now)
+          const name = intent.place.name || (SCENES[intent.place.scene] || {}).name || ''
+          api.log.info(`蓝汐小镇：她自己说要走，动身 → ${name}`)
+        } catch (error) {
+          api.log.debug('蓝汐小镇：自己动身识别失败 ' + (error && error.message ? error.message : error))
+        }
       })
     }
 
@@ -429,6 +687,49 @@ const defModule = {
     }
 
     /**
+     * 她自己给刚开出来的卡拿主意。
+     *
+     * 敲门/消息/路边小事原来挂在面板上等主人点「应下来」，主人不点就过期——
+     * 12-07 李爷爷约 14:06 下棋那次就是这样，她嘴上说去、人却没动。
+     * 现在这类世界自发的卡不再等人：让模型按她的性格和当下状态选一个，
+     * 选不出来（超时/没模型）就回落第一个选项（一般是「答应」）。
+     * 主人主动约人、指地方、给钱仍走各自的入口，不在这里改。
+     *
+     * @param cardId 刚写进 s.event 的卡 id；落地前复核，防止主人已经点了或卡已过期。
+     */
+    function settleBySelf(cardId) {
+      if (!cardId) return
+      // 取开卡那一刻的快照给模型读（异步期间 state 会被别的心跳改）
+      const snap = get()
+      const ev = snap.event
+      if (!ev || ev.id !== cardId) return
+      const card = { ...ev, options: (ev.options || []).map((o) => ({ ...o })) }
+
+      Promise.resolve(decideForHer({ api, card, state: snap, now: Date.now(), resolveModel }))
+        .then((picked) => {
+          const cur = get()
+          if (!cur.event || cur.event.id !== cardId) return   // 主人已点 / 已过期，别重复落地
+          const opts = cur.event.options || []
+          // 模型给的是 id；回落时取第一个。chooseEvent 认 id 也认序号。
+          const choice = picked && opts.some((o) => o.id === picked)
+            ? picked
+            : String((opts[0] || {}).id || '1')
+          const source = (cur.event && cur.event.source) === 'visit' ? 'visit' : 'event'
+          const now = Date.now()
+          const r = chooseEvent(cur, choice, now)
+          if (!r.ok) return
+          applyBond(cur, r.bond, now)
+          applyVisit(cur, r, now)
+          pushLog(cur, `【${r.title}】${r.message}（她自己拿的主意${picked ? '' : '，默认应下'}）`, source, now)
+          save()
+          api.log.info(`蓝汐小镇：她自己决定了「${r.title}」→ ${r.label}${picked ? '' : '（默认）'}`)
+        })
+        .catch((error) => {
+          api.log.debug('蓝汐小镇：她自己拿主意落地失败 ' + (error && error.message ? error.message : error))
+        })
+    }
+
+    /**
      * 到点了就赴约：走过去、坐下吃，回来时肚子是饱的。
      *
      * 全本地，不调模型——一天最多两三条，不该为此付费。
@@ -498,10 +799,12 @@ const defModule = {
       const card = pickEvent(s, now, w)
       if (!card) return
 
-      startEvent(s, card, now)
+      const opened = startEvent(s, card, now)
       pushLog(s, `【${card.title}】${card.text}`, 'event', now)
       save()
       api.log.info(`蓝汐小镇：触发事件「${card.title}」`)
+      // 路边小事也由她自己决定（不再是主人点选的挂起卡）
+      settleBySelf(opened.id)
     }
 
     /**
@@ -541,20 +844,23 @@ const defModule = {
             const t = Date.now()
             // 织的这一会儿她可能已经碰上别的事，或者卡已经被开过了——那就丢掉
             if (!s.event) {
-              startVisit(s, card, t)
+              const opened = startVisit(s, card, t)
               pushLog(s, `【${card.title}】${card.text}`, 'visit', t)
               save()
               api.log.info(`蓝汐小镇：${card.npcName}来找她了（${card.kind}${card.byModel ? '，现编' : '，本地'}）`)
+              // 她自己决定应不应，不等主人点
+              settleBySelf(opened.id)
             }
             visitBusy = false
           })
         return true
       }
 
-      startVisit(s, card, now)
+      const opened = startVisit(s, card, now)
       pushLog(s, `【${card.title}】${card.text}`, 'visit', now)
       save()
       api.log.info(`蓝汐小镇：${card.npcName}来找她了（${card.kind}）`)
+      settleBySelf(opened.id)
       return true
     }
 
@@ -623,14 +929,41 @@ const defModule = {
       try {
         if (!setting('perception')) return content
         const chat = info && info.chat
-        if (!shouldInjectPerception(chat)) return content
+        if (!shouldInjectPerception(chat, worldChatOpts())) return content
         if (!Array.isArray(content)) return content
+        const now = Date.now()
         const s = live()
-        const block = snapshot(s, Date.now(), {
+        let moved = null
+
+        // 主人私聊里明确放行（「那过去吧」）就硬动身，不赌模型会不会调 go_place。
+        const senderId = (info && info.senderId) || chat.userId
+        const owner = typeof api.isOwner === 'function' && api.isOwner(senderId)
+        if (owner && chat.kind === 'private') {
+          const chatId = chat.chatId || `private:${chat.userId}`
+          const logs = api.core?.hub?.chatLogOf?.(dayKey(now)) || []
+          const intent = ownerGoIntent(info && info.queryText, logs, chatId, now)
+          if (intent) {
+            const r = travel(s, intent.place.scene, intent.place.spot, now)
+            if (r.ok) {
+              save()
+              moved = { ...r, name: intent.place.name || (SCENES[intent.place.scene] || {}).name || '' }
+              api.log.info(`蓝汐小镇：主人放行，立即动身 → ${moved.name}`)
+            } else {
+              api.log.warn('蓝汐小镇：主人放行但没走成 ' + (r.reason || ''))
+            }
+          }
+        }
+
+        const block = snapshot(s, now, {
           weather: setting('weather'),
           events: setting('events'),
         })
-        return [{ type: 'text', text: block }, ...content]
+        const actionLine = moved
+          ? `\n【刚刚已经动身】主人让你过去，你已经${moved.onWay ? '出门前往' : '走到'} ${moved.name}。按这个事实说话，别再说「等下去」。\n`
+          : ''
+        // 世界人设也只在这里给名单内的会话：名单外连「你住在小镇」都看不到。
+        const worldBlock = worldRules.length ? worldRules.join('\n') + '\n\n' : ''
+        return [{ type: 'text', text: worldBlock + block + actionLine }, ...content]
       } catch (error) {
         api.log.debug('蓝汐小镇：注入位置失败 ' + (error && error.message ? error.message : error))
         return content
@@ -641,6 +974,8 @@ const defModule = {
 
     api.tool(({ chat, sessionId }) => {
       if (chat.kind === 'system') return []
+      // 名单外的 QQ 会话连工具都看不到——世界对他们不存在。
+      if (!shouldInjectPerception(chat, worldChatOpts())) return []
 
       const tools = [
         api.defineTool({
@@ -922,7 +1257,7 @@ const defModule = {
       if (setting('npcTalk')) {
         tools.push(api.defineTool({
           name: 'talk_to',
-          description: '跟人说话。旁边有人就当面说；不在身边的人（同学、熟邻居）可以打电话或发消息约她，不用等走到她旁边。对方会按自己的性格回你，这里等几秒到十几秒。回的是这个世界里真实发生的事，不是你在想象。',
+          description: '跟人说话、传话、问事。旁边有人就当面说；不在身边的人（同学、熟邻居）可以打电话或发消息聊，不用等走到她旁边。注意：这里只留下一句对话，不会把人约过来；要真约人见面用 meet_up。对方会按自己的性格回你，这里等几秒到十几秒。回的是这个世界里真实发生的事，不是你在想象。',
           properties: {
             who: { type: 'string', description: '对方的名字，比如 ' + NPCS.slice(0, 12).map((n) => n.name).join(' / ') },
             text: { type: 'string', description: '你想说的一句话，口语一点' },
@@ -1014,6 +1349,23 @@ const defModule = {
             // 聊过就熟一点（一天最多涨 3 点，见 bond.js）
             const after = bumpBond(s, npc.id, now, 1)
 
+            // 12-08 重构：明确邀约 + 明确答应 → 给她排一趟行程，走她的移动设定。
+            // 学院→家 10 分钟（距离表算），路上人留原地，到点 tick 落地出现在客厅。
+            // 不再写死 +60 分钟，也不用猜她嘴上说「上来啦/到门口」——位置只由行程决定。
+            let autoTrip = null
+            if (!npc.animal && acceptedInvite(said, reply)) {
+              const got = queueNpcTrip(s, npc, 'home', 'living', now, 'talk')
+              if (got.ok) {
+                autoTrip = got.trip
+                // 不另记 promise：plansAt 会从 at-15 分钟就压过作息，等于提前瞬移，
+                // 把行程的「路上留原地」废掉。答应这件事靠 npcFacts + 世界日志记着。
+              }
+            }
+
+            // 12-08 重构：位置不再由「她嘴上说到了没」决定，改由行程决定。
+            // 旧版靠 arrivedReply 猜「上来了/到门口/出电梯」，她每次换个说法就漏一个，
+            // 打了三版补丁还是追不完。现在邀约一答应就排行程，到点 tick 自己落地。
+
             const line = npc.animal
               ? `${npc.name} ${reply}`
               : remote
@@ -1037,8 +1389,11 @@ const defModule = {
                 ? `【旁支·转述】你给${npc.name}打电话/发消息约了，${npc.name}说：「${brief}」`
                 : `【旁支·转述】${npc.name}刚才说：「${brief}」`
             const tail = '（这是邻居说的话，不是主人说的。主人问起就照这句转述；没听清就老实说再去问问，别替她编。聊完回到主人这边。）'
+            const landed = autoTrip
+              ? `${npc.name}答应了，正从${(SCENES[autoTrip.from] || {}).name || autoTrip.from}走过来，${autoTrip.minutes}分钟，${clockOf(autoTrip.arriveAt)}到。到点会真的出现在客厅，路上人还在原处。`
+              : ''
 
-            return { ok: true, message: body + tail, byModel, bond: after.level }
+            return { ok: true, message: body + landed + tail, byModel, bond: after.level }
           },
         }))
 
@@ -1213,47 +1568,9 @@ const defModule = {
     })
 
     const CITY = activeCity()
-    const isCity = Boolean(CITY && CITY.walks && CITY.walks.length)
-    const address = homeLabel(CITY)
 
-    api.rule(isCity
-      ? [
-          `你住在${CITY.name}。一条河从城西绕过去，北面是山，中间是老城区。你和主人住在${address || '家里'}。`,
-          `城里有 ${Object.keys(SCENES).length} 片地方：${Object.values(SCENES).map((s) => s.name).join('、')}。家、菜市场、便利店、公园都在松园这一片；老街是吃饭看电影的；江堤是河边；学院是育才中学和大学；北山要爬。`,
-          '出门要走路。跨片少则几分钟，多则二十几分钟，路上就走路上，不能瞬移；到了才算到。走哪儿用 go_place，片区里换个地方用 walk_to。',
-          '每个地方大概做什么、几点开门，工具会告诉你；具体有什么、多少钱、什么味儿，得你自己走进去看。我能告诉你的都不如你亲眼看见的。',
-          '公园里有你熟的邻居：老周（看门人）、张奶奶（喂猫的老太太）、李爷爷（下棋的老头）、王阿姨（爱张罗的邻居）、陈叔叔（遛狗的）、豆豆和妞妞（邻居家两个小孩），还有陈叔叔的狗大黄和一只橘猫。',
-          '除了他们，城里还住着几百号人：菜市场卖鱼的、面馆下厨的、便利店收银的、江堤钓鱼的、公园遛弯的。这些人没有固定名单，走到哪儿碰上就是谁——他们的名字、身份、脾气，你走过去看一眼就知道，别自己编一个跟自己撞上的。',
-          '家是你和主人一起住的地方：客厅、厨房、阳台是你们俩共用的，房间是你自己的。家里没有别的人，别提妈妈、爸爸或其他家人。',
-          '你上午 8 点去学校，中午 12 点就放学回家，之后一整天都是你自己的时间。',
-          '这个世界会添人：聊天里真的说到了某个人，或者你在外面遇见了没见过的生面孔，可以用 add_resident 让 ta 住进来。写清楚 ta 是谁、多大、什么脾气、说话什么调、常在哪儿。别为了热闹自己编人。',
-          '这个世界有真实的天气，会下雨下雪。下雨下雪天外面没什么人，晚上也一样。',
-          '你会饿、会累，兜里的钱是这个月的零花钱。饿了就用 eat 找地方吃点，别硬扛；累狠了就回家歇着。吃饭要花钱，钱花光了就得省着——家里厨房下挂面不要钱。有人问你身体怎么样、身上还有多少钱，用 check_self 看一眼再说，别编。',
-          '主人说「给你零用钱 / 转你钱 / 拿去买点吃的」，用 give_pocket_money 真收下，别只嘴上谢；钱会进钱包，也会记进今天的经历。',
-          '有人问你「在哪 / 旁边有谁 / 在干嘛」，按每轮开头那段【你现在在……】说，别说这以外的地方，也别编旅行、外地、别的城市。',
-          '想走动用 walk_to，想出门用 go_place，想跟人说话用 talk_to，看周围用 look_around。',
-          'talk_to 不只限眼前的人：约同学或熟邻居，人不在身边就打电话/发消息，别因为「这片没她」就说约不了，更别替对方编回答。',
-          '主人说「约谁在哪儿见」「一起去哪玩」，用 meet_up：约谁、什么时候、在哪、做什么。对方答应才算约成，到点你们会真的在那个地方碰上；对方推掉就照实说，别说成约好了。',
-          '跟城里的人说话，是说给对方的，不是说给主人的。聊完就回到主人这边：主人问什么答什么，别把刚才那场对话接着往下说。',
-          '主人问起邻居刚才说了什么，按每轮开头【刚跟邻居聊过】转述；那里没写就说不知道或再去问问，别替邻居编答案。',
-          '遇到【眼下有件事】就用 choose 选一个；没有那一段就说明此刻没事。你每天晚上会在房间写日记。',
-          '邻居会主动来找你：敲门、发消息、在路上喊住你。答应还是推掉都由你定——别客气，也别硬撑；答应了就照着做，说过的话会被记下来。',
-        ]
-      : [
-          '你住在一个很小的蓝汐小镇里，只有三个地方：家、公园、学校。',
-          '家是你和主人一起住的地方：客厅、厨房、阳台是你们俩共用的，房间是你自己的。家里没有别的人，别提妈妈、爸爸或其他家人。',
-          '你上午 8 点去学校，中午 12 点就放学回家，之后一整天都是你自己的时间。',
-          '公园里有邻居：老周（看门人）、张奶奶（喂猫的老太太）、李爷爷（下棋的老头）、王阿姨（爱张罗的邻居）、陈叔叔（遛狗的）、豆豆和妞妞（邻居家两个小孩），还有陈叔叔的狗大黄和一只橘猫。可能还有后来搬来的人，用 who_lives_here 查。',
-          '这个世界会添人：聊天里真的说到了某个人，或者你在外面遇见了没见过的生面孔，可以用 add_resident 让 ta 住进来。写清楚 ta 是谁、多大、什么脾气、说话什么调、常在哪儿——含糊的人会变成一个空壳。别为了热闹自己编人。',
-          '这个世界有真实的天气，会下雨下雪。下雨下雪天公园里没什么人，晚上也一样。',
-          '有人问你「在哪 / 旁边有谁 / 在干嘛」，按每轮开头那段【你现在在自己的蓝汐小镇里】说，别说这三个以外的地方，也别编旅行、外地、别的城市。',
-          '想走动用 walk_to，想换地方用 go_place，想跟人说话用 talk_to，看周围用 look_around。',
-          '主人说「约谁在哪儿见」「一起去哪玩」，用 meet_up：约谁、什么时候、在哪、做什么。对方答应才算约成，到点你们会真的在那个地方碰上；对方推掉就照实说，别说成约好了。',
-          '跟城里的人说话，是说给对方的，不是说给主人的。聊完就回到主人这边：主人问什么答什么，别把刚才那场对话接着往下说。',
-          '主人问起邻居刚才说了什么，按每轮开头【刚跟邻居聊过】转述；那里没写就说不知道或再去问问，别替邻居编答案。',
-          '遇到【眼下有件事】就用 choose 选一个；没有那一段就说明此刻没事。你每天晚上会在房间写日记，被问到今天过得怎么样可以照实说。',
-          '邻居会主动来找你：敲门、发消息、在路上喊住你。答应还是推掉都由你定——别客气，也别硬撑；答应了就照着做，说过的话会被记下来。',
-        ])
+    // 小镇人设只随名单内的会话注入（见 prompt 钩子），不再写进全局规则。
+    const worldRules = townWorldRules(CITY)
 
     // ---------------------------------------------------------------- 路由
 
